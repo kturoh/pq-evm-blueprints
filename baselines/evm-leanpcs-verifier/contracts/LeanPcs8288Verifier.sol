@@ -158,6 +158,9 @@ contract LeanPcs8288Verifier {
             // 0x4c00..0x55ff : foldedVals[0..79]
             // 0x5600..0x5dff : finalCoeffs[0..63]
             // 0x5e00..0x63ff : finalCoeffs absorb scratch
+            // 0x6400..0x6bff : xBase[0..55] (hotspot 3 pre-loop scratch)
+            // 0xc00..0xdbf   : V5 kernel scratch (c limbs 0xc00..0xc80, f limbs 0xca0..0xd20, c5..c8 0xd40..0xda0)
+            // 0x6c00..0x72ff : invX[0..55] / batch-invert prefix scratch
 
             function fpPow(base, exponent) -> res {
                 res := 1
@@ -210,12 +213,25 @@ contract LeanPcs8288Verifier {
                 inv := mulmod(t, xffffff, P)
             }
 
+            // Nibble-reversal LUT: nibble i of 0xf7b3d591e6a2c480 holds bitRev4(i).
+            // Reverses the low 20 bits via 5 lookups, then shifts down to `bits`.
+            // (Hotspot 3: replaces the per-query bitRev loop, ~17 iters, in foldCoset4.)
             function bitRev(x, bits) -> r {
-                let v := x
-                for { let i := 0 } lt(i, bits) { i := add(i, 1) } {
-                    r := or(shl(1, r), and(v, 1))
-                    v := shr(1, v)
-                }
+                let lut := 0xf7b3d591e6a2c480
+                let t := or(
+                    shl(16, and(shr(shl(2, and(x, 15)), lut), 15)),
+                    or(
+                        shl(12, and(shr(shl(2, and(shr(4, x), 15)), lut), 15)),
+                        or(
+                            shl(8, and(shr(shl(2, and(shr(8, x), 15)), lut), 15)),
+                            or(
+                                shl(4, and(shr(shl(2, and(shr(12, x), 15)), lut), 15)),
+                                and(shr(shl(2, and(shr(16, x), 15)), lut), 15)
+                            )
+                        )
+                    )
+                )
+                r := shr(sub(20, bits), t)
             }
 
             function fp5Add(a, b) -> r {
@@ -261,43 +277,6 @@ contract LeanPcs8288Verifier {
                 let r2 := mod(add(sub(add(OFF5, add(add(mul(a0, b2), mul(a1, b1)), mul(a2, b0))), c5), add(c7, c8)), P)
                 let r3 := mod(add(sub(add(OFF5, add(add(mul(a0, b3), mul(a1, b2)), add(mul(a2, b1), mul(a3, b0)))), c6), c8), P)
                 let r4 := mod(sub(add(OFF5, add(add(add(mul(a0, b4), mul(a1, b3)), add(mul(a2, b2), mul(a3, b1))), mul(a4, b0))), c7), P)
-                r := or(r0, or(shl(32, r1), or(shl(64, r2), or(shl(96, r3), shl(128, r4)))))
-            }
-
-            // Direct unpacked butterfly: sum_k + alpha * ((u_k - v_k)*yInv - sum_k)
-            // Reads unpacked alpha[0..4] from 0x900..0x980. Uses 0x9a0..0xa20 (sum) and 0xb00..0xb80 (t).
-            function foldButterfly(u, v, yInv) -> r {
-                for { let k := 0 } lt(k, 5) { k := add(k, 1) } {
-                    let sh := shl(5, k)
-                    let uk := and(shr(sh, u), 0xffffffff)
-                    let vk := and(shr(sh, v), 0xffffffff)
-                    let sk := add(uk, vk)
-                    mstore(add(0x9a0, sh), sk)
-                    let dk := mulmod(sub(add(uk, P), vk), yInv, P)
-                    mstore(add(0xb00, sh), mod(sub(add(dk, TWO_P), sk), P))
-                }
-
-                let t0 := mload(0xb00)
-                let t1 := mload(0xb20)
-                let t2 := mload(0xb40)
-                let t3 := mload(0xb60)
-                let t4 := mload(0xb80)
-                let a0 := mload(0x900)
-                let a1 := mload(0x920)
-                let a2 := mload(0x940)
-                let a3 := mload(0x960)
-                let a4 := mload(0x980)
-
-                let c5 := add(add(mul(a1, t4), mul(a2, t3)), add(mul(a3, t2), mul(a4, t1)))
-                let c6 := add(add(mul(a2, t4), mul(a3, t3)), mul(a4, t2))
-                let c7 := add(mul(a3, t4), mul(a4, t3))
-                let c8 := mul(a4, t4)
-
-                let r0 := mod(sub(add(add(OFF5, mload(0x9a0)), add(mul(a0, t0), c5)), c8), P)
-                let r1 := mod(add(mload(0x9c0), add(add(mul(a0, t1), mul(a1, t0)), c6)), P)
-                let r2 := mod(add(sub(add(OFF5, add(mload(0x9e0), add(add(mul(a0, t2), mul(a1, t1)), mul(a2, t0)))), c5), add(c7, c8)), P)
-                let r3 := mod(add(sub(add(OFF5, add(mload(0xa00), add(add(mul(a0, t3), mul(a1, t2)), add(mul(a2, t1), mul(a3, t0))))), c6), c8), P)
-                let r4 := mod(sub(add(OFF5, add(mload(0xa20), add(add(add(mul(a0, t4), mul(a1, t3)), add(mul(a2, t2), mul(a3, t1))), mul(a4, t0)))), c7), P)
                 r := or(r0, or(shl(32, r1), or(shl(64, r2), or(shl(96, r3), shl(128, r4)))))
             }
 
@@ -426,9 +405,37 @@ contract LeanPcs8288Verifier {
                 good := 1
             }
 
-            function foldCoset4(qIdx, omega, qBits, alphaBaseMem) -> foldedVal, nextPt {
-                let xBase := fpPow(omega, bitRev(qIdx, qBits))
-                let invX := fpInvP(xBase)
+            // Montgomery batch inversion (hotspot 3): inverts the q values stored
+            // at xMem, writing the inverses into prefMem (which doubles as the
+            // prefix-product scratch). One fpInvP per round instead of one per query.
+            // Requires all xMem values nonzero (here: powers of a root of unity).
+            function batchInvert(xMem, prefMem, q) {
+                let acc := 1
+                for { let i := 0 } lt(i, q) { i := add(i, 1) } {
+                    mstore(add(prefMem, shl(5, i)), acc)
+                    acc := mulmod(acc, mload(add(xMem, shl(5, i))), P)
+                }
+                acc := fpInvP(acc)
+                for { let i := q } gt(i, 0) {} {
+                    i := sub(i, 1)
+                    let invXi := mulmod(acc, mload(add(prefMem, shl(5, i))), P)
+                    acc := mulmod(acc, mload(add(xMem, shl(5, i))), P)
+                    mstore(add(prefMem, shl(5, i)), invXi)
+                }
+            }
+
+            // Hotspot (4): foldButterfly is inlined into the pairs loop, with the
+            // stage alpha held in stack vars (a0..a4, unpacked once per stage
+            // instead of reloaded from 0x900..0x980 per butterfly), and lazy
+            // reduction on the butterfly differences: t_k is stored unreduced
+            // (t_k = dk + 2P - sk < 3P). The final limb mods make the result
+            // identical, since every downstream use of t_k is linear mod P and
+            // all intermediates stay far below 2^256. The k-loop itself is kept
+            // (naive unrolling measured slower: stack pressure beats the saved
+            // loop overhead), and Karatsuba does not pay on the EVM (a 5-gas
+            // MUL saved costs several 3-gas ADDs). The old foldButterfly
+            // function is removed; its math is unchanged, only inlined.
+            function foldCoset4(xBase, invX, alphaBaseMem) -> foldedVal, nextPt {
                 nextPt := mulmod(xBase, xBase, P)
                 nextPt := mulmod(nextPt, nextPt, P)
                 nextPt := mulmod(nextPt, nextPt, P)
@@ -437,18 +444,42 @@ contract LeanPcs8288Verifier {
                 for { let s := 0 } lt(s, 4) { s := add(s, 1) } {
                     let pairs := shl(sub(3, s), 1)
                     let alpha := mload(add(alphaBaseMem, shl(5, s)))
-                    mstore(0x900, and(alpha, 0xffffffff))
-                    mstore(0x920, and(shr(32, alpha), 0xffffffff))
-                    mstore(0x940, and(shr(64, alpha), 0xffffffff))
-                    mstore(0x960, and(shr(96, alpha), 0xffffffff))
-                    mstore(0x980, shr(128, alpha))
+                    let a0 := and(alpha, 0xffffffff)
+                    let a1 := and(shr(32, alpha), 0xffffffff)
+                    let a2 := and(shr(64, alpha), 0xffffffff)
+                    let a3 := and(shr(96, alpha), 0xffffffff)
+                    let a4 := shr(128, alpha)
 
                     for { let j := 0 } lt(j, pairs) { j := add(j, 1) } {
                         let u := mload(add(0x240, shl(6, j)))
                         let v := mload(add(0x260, shl(6, j)))
                         let iz := and(shr(shl(5, j), INV_ZETA_BITREV_LUT), 0xffffffff)
                         let yInv := mulmod(invX, iz, P)
-                        mstore(add(0x240, shl(5, j)), foldButterfly(u, v, yInv))
+                        // --- inlined foldButterfly(u, v, yInv) ---
+                        for { let k := 0 } lt(k, 5) { k := add(k, 1) } {
+                            let sh := shl(5, k)
+                            let uk := and(shr(sh, u), 0xffffffff)
+                            let vk := and(shr(sh, v), 0xffffffff)
+                            let sk := add(uk, vk)
+                            mstore(add(0x9a0, sh), sk)
+                            let dk := mulmod(sub(add(uk, P), vk), yInv, P)
+                            mstore(add(0xb00, sh), sub(add(dk, TWO_P), sk))
+                        }
+                        let t0 := mload(0xb00)
+                        let t1 := mload(0xb20)
+                        let t2 := mload(0xb40)
+                        let t3 := mload(0xb60)
+                        let t4 := mload(0xb80)
+                        let c5 := add(add(mul(a1, t4), mul(a2, t3)), add(mul(a3, t2), mul(a4, t1)))
+                        let c6 := add(add(mul(a2, t4), mul(a3, t3)), mul(a4, t2))
+                        let c7 := add(mul(a3, t4), mul(a4, t3))
+                        let c8 := mul(a4, t4)
+                        let r0 := mod(sub(add(add(OFF5, mload(0x9a0)), add(mul(a0, t0), c5)), c8), P)
+                        let r1 := mod(add(mload(0x9c0), add(add(mul(a0, t1), mul(a1, t0)), c6)), P)
+                        let r2 := mod(add(sub(add(OFF5, add(mload(0x9e0), add(add(mul(a0, t2), mul(a1, t1)), mul(a2, t0)))), c5), add(c7, c8)), P)
+                        let r3 := mod(add(sub(add(OFF5, add(mload(0xa00), add(add(mul(a0, t3), mul(a1, t2)), add(mul(a2, t1), mul(a3, t0))))), c6), c8), P)
+                        let r4 := mod(sub(add(OFF5, add(mload(0xa20), add(add(add(mul(a0, t4), mul(a1, t3)), add(mul(a2, t2), mul(a3, t1))), mul(a4, t0)))), c7), P)
+                        mstore(add(0x240, shl(5, j)), or(r0, or(shl(32, r1), or(shl(64, r2), or(shl(96, r3), shl(128, r4))))))
                     }
                     invX := mulmod(invX, invX, P)
                 }
@@ -491,6 +522,93 @@ contract LeanPcs8288Verifier {
                 }
             }
 
+            // V5 (Rung 1): memory-resident evalPowKernelBase for the fixed
+            // counts 14 / 10. The fp5 multiply keeps its limbs in fixed memory
+            // slots (0xc00..0xda0, documented in the memory map) instead of
+            // the stack: with ~30 live values the via-IR codegen spills around
+            // every fp5Mul call (~1,340 gas/call with varying operands), while
+            // the memory version measures ~13.5k/9.5k per 14-/10-call vs
+            // ~22.3k/15.4k looped. Math is identical to evalPowKernelBase
+            // (same factor limbs, same fp5Mul limb formulas, same reductions).
+            // The generic looped function is kept for other counts (M1 toy).
+function evalPowKernelBaseV5_14(alphaStartMem, zBase) -> ac {
+    let zp := mod(zBase, P)
+    for { let i := 0 } lt(i, 14) { i := add(i, 1) } {
+        let a := mload(add(alphaStartMem, shl(5, i)))
+        let zm1 := addmod(zp, sub(P, 1), P)
+        mstore(0xca0, addmod(mulmod(and(a, 0xffffffff), zm1, P), 1, P))
+        mstore(0xcc0, mulmod(and(shr(32, a), 0xffffffff), zm1, P))
+        mstore(0xce0, mulmod(and(shr(64, a), 0xffffffff), zm1, P))
+        mstore(0xd00, mulmod(and(shr(96, a), 0xffffffff), zm1, P))
+        mstore(0xd20, mulmod(shr(128, a), zm1, P))
+        switch i
+        case 0 {
+            mstore(0xc00, mload(0xca0))
+            mstore(0xc20, mload(0xcc0))
+            mstore(0xc40, mload(0xce0))
+            mstore(0xc60, mload(0xd00))
+            mstore(0xc80, mload(0xd20))
+        }
+        default {
+            mstore(0xd40, add(add(mul(mload(0xc20), mload(0xd20)), mul(mload(0xc40), mload(0xd00))), add(mul(mload(0xc60), mload(0xce0)), mul(mload(0xc80), mload(0xcc0)))))
+            mstore(0xd60, add(add(mul(mload(0xc40), mload(0xd20)), mul(mload(0xc60), mload(0xd00))), mul(mload(0xc80), mload(0xce0))))
+            mstore(0xd80, add(mul(mload(0xc60), mload(0xd20)), mul(mload(0xc80), mload(0xd00))))
+            mstore(0xda0, mul(mload(0xc80), mload(0xd20)))
+            let d0 := mod(sub(add(add(OFF5, mul(mload(0xc00), mload(0xca0))), mload(0xd40)), mload(0xda0)), P)
+            let d1 := mod(add(add(mul(mload(0xc00), mload(0xcc0)), mul(mload(0xc20), mload(0xca0))), mload(0xd60)), P)
+            let d2 := mod(add(sub(add(OFF5, add(add(mul(mload(0xc00), mload(0xce0)), mul(mload(0xc20), mload(0xcc0))), mul(mload(0xc40), mload(0xca0)))), mload(0xd40)), add(mload(0xd80), mload(0xda0))), P)
+            let d3 := mod(add(sub(add(OFF5, add(add(mul(mload(0xc00), mload(0xd00)), mul(mload(0xc20), mload(0xce0))), add(mul(mload(0xc40), mload(0xcc0)), mul(mload(0xc60), mload(0xca0))))), mload(0xd60)), mload(0xda0)), P)
+            let d4 := mod(sub(add(OFF5, add(add(add(mul(mload(0xc00), mload(0xd20)), mul(mload(0xc20), mload(0xd00))), add(mul(mload(0xc40), mload(0xce0)), mul(mload(0xc60), mload(0xcc0)))), mul(mload(0xc80), mload(0xca0)))), mload(0xd80)), P)
+            mstore(0xc00, d0)
+            mstore(0xc20, d1)
+            mstore(0xc40, d2)
+            mstore(0xc60, d3)
+            mstore(0xc80, d4)
+        }
+        if lt(add(i, 1), 14) { zp := mulmod(zp, zp, P) }
+    }
+    ac := or(mload(0xc00), or(shl(32, mload(0xc20)), or(shl(64, mload(0xc40)), or(shl(96, mload(0xc60)), shl(128, mload(0xc80))))))
+}
+
+function evalPowKernelBaseV5_10(alphaStartMem, zBase) -> ac {
+    let zp := mod(zBase, P)
+    for { let i := 0 } lt(i, 10) { i := add(i, 1) } {
+        let a := mload(add(alphaStartMem, shl(5, i)))
+        let zm1 := addmod(zp, sub(P, 1), P)
+        mstore(0xca0, addmod(mulmod(and(a, 0xffffffff), zm1, P), 1, P))
+        mstore(0xcc0, mulmod(and(shr(32, a), 0xffffffff), zm1, P))
+        mstore(0xce0, mulmod(and(shr(64, a), 0xffffffff), zm1, P))
+        mstore(0xd00, mulmod(and(shr(96, a), 0xffffffff), zm1, P))
+        mstore(0xd20, mulmod(shr(128, a), zm1, P))
+        switch i
+        case 0 {
+            mstore(0xc00, mload(0xca0))
+            mstore(0xc20, mload(0xcc0))
+            mstore(0xc40, mload(0xce0))
+            mstore(0xc60, mload(0xd00))
+            mstore(0xc80, mload(0xd20))
+        }
+        default {
+            mstore(0xd40, add(add(mul(mload(0xc20), mload(0xd20)), mul(mload(0xc40), mload(0xd00))), add(mul(mload(0xc60), mload(0xce0)), mul(mload(0xc80), mload(0xcc0)))))
+            mstore(0xd60, add(add(mul(mload(0xc40), mload(0xd20)), mul(mload(0xc60), mload(0xd00))), mul(mload(0xc80), mload(0xce0))))
+            mstore(0xd80, add(mul(mload(0xc60), mload(0xd20)), mul(mload(0xc80), mload(0xd00))))
+            mstore(0xda0, mul(mload(0xc80), mload(0xd20)))
+            let d0 := mod(sub(add(add(OFF5, mul(mload(0xc00), mload(0xca0))), mload(0xd40)), mload(0xda0)), P)
+            let d1 := mod(add(add(mul(mload(0xc00), mload(0xcc0)), mul(mload(0xc20), mload(0xca0))), mload(0xd60)), P)
+            let d2 := mod(add(sub(add(OFF5, add(add(mul(mload(0xc00), mload(0xce0)), mul(mload(0xc20), mload(0xcc0))), mul(mload(0xc40), mload(0xca0)))), mload(0xd40)), add(mload(0xd80), mload(0xda0))), P)
+            let d3 := mod(add(sub(add(OFF5, add(add(mul(mload(0xc00), mload(0xd00)), mul(mload(0xc20), mload(0xce0))), add(mul(mload(0xc40), mload(0xcc0)), mul(mload(0xc60), mload(0xca0))))), mload(0xd60)), mload(0xda0)), P)
+            let d4 := mod(sub(add(OFF5, add(add(add(mul(mload(0xc00), mload(0xd20)), mul(mload(0xc20), mload(0xd00))), add(mul(mload(0xc40), mload(0xce0)), mul(mload(0xc60), mload(0xcc0)))), mul(mload(0xc80), mload(0xca0)))), mload(0xd80)), P)
+            mstore(0xc00, d0)
+            mstore(0xc20, d1)
+            mstore(0xc40, d2)
+            mstore(0xc60, d3)
+            mstore(0xc80, d4)
+        }
+        if lt(add(i, 1), 10) { zp := mulmod(zp, zp, P) }
+    }
+    ac := or(mload(0xc00), or(shl(32, mload(0xc20)), or(shl(64, mload(0xc40)), or(shl(96, mload(0xc60)), shl(128, mload(0xc80))))))
+}
+
             function evalFinalPolyBase(coeffsMem, count, zBase) -> acc {
                 let idx := sub(count, 1)
                 acc := mload(add(coeffsMem, shl(5, idx)))
@@ -518,13 +636,18 @@ contract LeanPcs8288Verifier {
                 mstore(0xae0, 2)
             }
             case 1 {
-                // MCA_128: mu0=18, finalVars=6, pow=22, q=[36,27,22]
+                // MCA_128-R1 (hotspot 2): mu0=18, finalVars=6, pow=30, q=[25,21,17],
+                // domains (22,19,16). pr-15 query minima at grinding 30; the pinned
+                // soundness model gives 128.13 MCA bits (see soundness check 5 Dec).
+                // NOTE: no prover ships in this repo, so no proof exists yet for
+                // this profile; end-to-end revm verification awaits a regenerated
+                // proof. Gas below is analytic (measured per-query costs).
                 mstore(0xa40, 18)
                 mstore(0xa60, 6)
-                mstore(0xa80, 234)
-                mstore(0xaa0, 36)
-                mstore(0xac0, 27)
-                mstore(0xae0, 22)
+                mstore(0xa80, 226)
+                mstore(0xaa0, 25)
+                mstore(0xac0, 21)
+                mstore(0xae0, 17)
             }
             default {
                 // JOHNSON_128 (profileId == 2): mu0=18, finalVars=6, pow=22, q=[56,45,37]
@@ -684,9 +807,10 @@ contract LeanPcs8288Verifier {
                     if eq(r, 2) { omega := OMEGA_7 depth := 3 }
                 }
                 case 1 {
-                    if eq(r, 0) { omega := OMEGA_21 depth := 17 }
-                    if eq(r, 1) { omega := OMEGA_18 depth := 14 }
-                    if eq(r, 2) { omega := OMEGA_15 depth := 11 }
+                    // Hotspot (2) rate schedule (22,19,16): same roots/depths as Johnson.
+                    if eq(r, 0) { omega := OMEGA_22 depth := 18 }
+                    if eq(r, 1) { omega := OMEGA_19 depth := 15 }
+                    if eq(r, 2) { omega := OMEGA_16 depth := 12 }
                 }
                 default {
                     if eq(r, 0) { omega := OMEGA_22 depth := 18 }
@@ -696,6 +820,15 @@ contract LeanPcs8288Verifier {
                 let cosetMask := sub(shl(depth, 1), 1)
 
                 mstore(0x860, squeezeIndices(mload(0x860), numQ, cosetMask))
+
+                // Hotspot (3): precompute xBase = OMEGA^bitRev(qIdx) for the round
+                // and batch-invert once, instead of fpInvP(fpPow(...)) per query.
+                // xBase[0..numQ-1] at 0x6400, invX[0..numQ-1] at 0x6c00.
+                for { let q := 0 } lt(q, numQ) { q := add(q, 1) } {
+                    let qIdx := mload(add(0x1000, shl(5, q)))
+                    mstore(add(0x6400, shl(5, q)), fpPow(omega, bitRev(qIdx, depth)))
+                }
+                batchInvert(0x6400, 0x6c00, numQ)
 
                 // Read leaves, hash leaves, fold cosets
                 for { let q := 0 } lt(q, numQ) { q := add(q, 1) } {
@@ -713,7 +846,7 @@ contract LeanPcs8288Verifier {
                         mstore(add(0x240, shl(5, m)), w)
                     }
                     cdPtr := add(cdPtr, 320)
-                    let fv, npt := foldCoset4(qIdx, omega, depth, alphaBase)
+                    let fv, npt := foldCoset4(mload(add(0x6400, shl(5, q))), mload(add(0x6c00, shl(5, q))), alphaBase)
                     mstore(add(0x4c00, shl(5, q)), fv)
                     if eq(r, 0) { mstore(add(0x1a00, shl(5, q)), npt) }
                     if eq(r, 1) { mstore(add(0x2400, shl(5, q)), npt) }
@@ -822,7 +955,12 @@ contract LeanPcs8288Verifier {
             wTotal := fp5Add(wTotal, fp5Mul(g1, evalPowKernel(0x4c0, mu1, mload(0x6e0))))
             let gp1 := fp5Mul(g1, g1)
             for { let q := 0 } lt(q, q0) { q := add(q, 1) } {
-                wTotal := fp5Add(wTotal, fp5Mul(gp1, evalPowKernelBase(0x4c0, mu1, mload(add(0x1a00, shl(5, q))))))
+                let k
+                switch mu1
+                case 14 { k := evalPowKernelBaseV5_14(0x4c0, mload(add(0x1a00, shl(5, q)))) }
+                case 10 { k := evalPowKernelBaseV5_10(0x4c0, mload(add(0x1a00, shl(5, q)))) }
+                default { k := evalPowKernelBase(0x4c0, mu1, mload(add(0x1a00, shl(5, q)))) }
+                wTotal := fp5Add(wTotal, fp5Mul(gp1, k))
                 gp1 := fp5Mul(gp1, g1)
             }
 
@@ -833,7 +971,12 @@ contract LeanPcs8288Verifier {
             wTotal := fp5Add(wTotal, fp5Mul(g2, evalPowKernel(0x540, mu2, mload(0x700))))
             let gp2 := fp5Mul(g2, g2)
             for { let q := 0 } lt(q, q1) { q := add(q, 1) } {
-                wTotal := fp5Add(wTotal, fp5Mul(gp2, evalPowKernelBase(0x540, mu2, mload(add(0x2400, shl(5, q))))))
+                let k
+                switch mu2
+                case 14 { k := evalPowKernelBaseV5_14(0x540, mload(add(0x2400, shl(5, q)))) }
+                case 10 { k := evalPowKernelBaseV5_10(0x540, mload(add(0x2400, shl(5, q)))) }
+                default { k := evalPowKernelBase(0x540, mu2, mload(add(0x2400, shl(5, q)))) }
+                wTotal := fp5Add(wTotal, fp5Mul(gp2, k))
                 gp2 := fp5Mul(gp2, g2)
             }
 
